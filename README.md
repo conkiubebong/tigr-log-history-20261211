@@ -20,6 +20,14 @@ fields, `Handler`, `Formatter`) rather than any Rust crate's API, so Tigr code u
 like the Python a Tigr programmer already knows. The *implementation* underneath is free to
 use fast, correct Rust logging primitives.
 
+## Implementation note
+
+This isn't meant to become a second, parallel logging system living alongside the main
+stdlib's existing (simpler) `logging` module forever — the intent is to build the structured/
+span machinery here, then fold it into (or have it replace) that module once it's solid, so
+Tigr ends up with one logging module, not two. Reuse the main stdlib's existing
+`Machine.stderr` incremental-output mechanism rather than adding a second output path.
+
 ## Status
 
 Planning / early implementation. Not yet integrated into the main Tigr toolchain.
