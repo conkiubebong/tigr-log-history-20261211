@@ -30,15 +30,104 @@ Tigr ends up with one logging module, not two. Reuse the main stdlib's existing
 
 ## Status
 
-Planning / early implementation. Not yet integrated into the main Tigr toolchain.
+**0.1.0 — initial implementation of the standalone prototype.** This crate is a real, working
+Rust implementation of the structured-fields-and-spans mechanism described above, built on top
+of [`tracing`](https://docs.rs/tracing) and [`tracing-subscriber`](https://docs.rs/tracing-subscriber).
+
+**This is explicitly NOT yet integrated into the main Tigr compiler/toolchain.** The main
+stdlib still has, and continues to use, its own separate, simpler `logging` module (flat
+strings, no fields, no spans). Nothing here changes that today. This crate exists so the
+structured/span mechanism can be built, tested and reviewed on its own, before a later task
+folds it into (or replaces) the main stdlib's `logging` module per the "Implementation note"
+above.
 
 ## Scope (first cut)
 
-- `get_logger(name)` returning a logger object
-- `.debug()`/`.info()`/`.warning()`/`.error()` with structured keyword fields
-- At least one handler (stderr) and one formatter (plain text, including the fields)
-- A notion of a "span"/context that attaches fields to every log line emitted inside it
+- [x] `get_logger(name)` returning a logger handle
+- [x] `.debug()` / `.info()` / `.warning()` / `.error()` (and `.critical()`) with structured
+      key-value fields
+- [x] At least one handler (stderr) and one formatter (plain text, including the fields), via
+      `init()`
+- [x] A "span" concept that attaches fields to every log line emitted inside it, until it's
+      exited — built directly on `tracing`'s own span mechanism, not reimplemented
+
+## Usage
+
+Add the dependency (from a local path checkout, or `git` dependency, until this is published
+to a registry):
+
+```toml
+[dependencies]
+tigr-log = "0.1"
+```
+
+```rust
+fn main() {
+    // Install a default stderr subscriber (plain text, with fields). Mirrors Python's
+    // `logging.basicConfig()`. Respects `RUST_LOG` for level filtering (default: info).
+    tigr_log::init();
+
+    // Mirrors Python's `logging.getLogger(name)`.
+    let logger = tigr_log::get_logger("myapp.requests");
+
+    logger.info("server started", &[("port", "8080")]);
+
+    {
+        // Entering a span attaches its fields to every log emitted inside it. This is the
+        // one piece with no direct Python `logging` equivalent.
+        let _span = logger.span("request", &[("request_id", "abc123")]);
+
+        // Carries request_id="abc123" automatically.
+        logger.info("handling request", &[("method", "GET")]);
+        logger.warning("slow downstream call", &[("latency_ms", "900")]);
+    } // span exits here; request_id no longer attaches to later logs.
+
+    logger.error("no active request", &[("code", "404")]);
+}
+```
+
+Running the above with `init()` installed (`cargo run --example basic`, actual captured output)
+produces plain-text lines on stderr like:
+
+```text
+2026-12-01T08:44:31.456403Z  INFO server started logger="myapp.requests" fields=port="8080"
+2026-12-01T08:44:31.457039Z  INFO span{logger="myapp.requests" span_name=request fields=request_id="abc123"}: handling request logger="myapp.requests" fields=method="GET"
+2026-12-01T08:44:31.457114Z  WARN span{logger="myapp.requests" span_name=request fields=request_id="abc123"}: slow downstream call logger="myapp.requests" fields=latency_ms="900"
+2026-12-01T08:44:31.457191Z ERROR no active request logger="myapp.requests" fields=code="404"
+```
+
+Note how the `request_id` field (shown via the `span{...}` scope that `tracing-subscriber`
+prints automatically before the message) appears on the two lines logged inside the span, and
+is gone from the final `error` line logged after the span exited.
+
+See `src/lib.rs` for full API docs (`cargo doc --open`), `examples/basic.rs` for this exact
+runnable example, and `tests/spans.rs` for a runnable integration test that asserts this exact
+leak-free behavior.
+
+## Running the tests
+
+```powershell
+cargo test
+```
+
+Covers: each log level with fields, the `critical` marker field, span fields attaching to logs
+emitted inside a span, span fields *not* leaking to logs emitted after the span exits, and
+nested spans combining fields from multiple active scopes.
+
+## Compatibility notes
+
+- API reference: Python's `logging` module (`getLogger`, `Logger.debug`/`.info`/`.warning`/
+  `.error`/`.critical`) for everything that has a direct Python equivalent, per `STANDARDS.md`.
+- `Handler`/`Formatter`-equivalent: `init()` currently installs one fixed stderr + plain-text
+  combination (the "at least one output path" required for this first cut). Pluggable
+  handler/formatter objects mirroring Python's `Handler`/`Formatter` classes are not yet
+  implemented.
+- Spans/structured fields: new surface beyond Python's `logging`, per `STANDARDS.md`'s
+  guidance that this is the one genuinely new piece. Implemented directly on `tracing`'s own
+  span/field model rather than a reimplementation.
+- Field values are currently `&str` only (no typed/numeric field values yet).
 
 ## License
 
-Not yet decided — private/internal while under development.
+MIT. See `LICENSE`.
+
