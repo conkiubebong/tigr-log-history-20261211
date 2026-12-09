@@ -1,0 +1,4 @@
+name = "tigr-log"
+version = "v0.1.1"
+entry = "pylog.tg"
+exports = ["pylog"]
