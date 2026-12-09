@@ -1,0 +1,8 @@
+from pylog import basic_config, get_logger, DEBUG, WARNING, ERROR
+basic_config(WARNING)
+logger = get_logger("release.smoke")
+assert not logger.is_enabled_for(DEBUG)
+assert logger.is_enabled_for(ERROR)
+logger.debug("filtered release marker")
+logger.warning("visible release marker")
+print("LOG-SMOKE-PASS")
