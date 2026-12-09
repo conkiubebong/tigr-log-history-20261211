@@ -1,0 +1,12 @@
+{
+  "name": "tigr-log",
+  "latest": "v0.1.1",
+  "versions": {
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigr-log/releases/download/v0.1.1/tigr-log-v0.1.1.zip",
+      "sha256": "28532e6a5bdc1a7880c055fb1cb176ce1b8fc19c4530178f9ecd3834a7655bc3",
+      "dependencies": {},
+      "changelog": "Add the standalone Tigr logging module."
+    }
+  }
+}
