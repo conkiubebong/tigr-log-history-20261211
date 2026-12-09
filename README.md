@@ -1,5 +1,24 @@
 # tigr-log
 
+## Tigr source module
+
+The package installs the standalone `pylog` module. It provides logger names, inherited levels, formatting and severity methods. The native implementation writes log lines to stdout.
+
+```sh
+daomai install tigr-log@v0.1.1
+```
+
+```python
+from pylog import WARNING, basic_config, get_logger
+
+basic_config(WARNING)
+get_logger("app.device").warning("device disconnected")
+```
+
+Build or run the example from a project that has installed the package. Bootstrap installations store dependencies under `modules/`. The release comes as one STORED ZIP containing the Tigr source, module metadata, and MIT license.
+
+## Original Rust prototype
+
 Structured, span-based logging for the [Tigr](https://github.com/conkiubebong/Tigr) language.
 
 ## Why this exists
@@ -130,4 +149,3 @@ nested spans combining fields from multiple active scopes.
 ## License
 
 MIT. See `LICENSE`.
-
