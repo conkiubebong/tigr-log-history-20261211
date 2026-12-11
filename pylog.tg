@@ -1,0 +1,238 @@
+# Pure-Tigr port of a Python-`logging`-shaped subset of the API described in tigr-log's
+# README (getLogger, Logger.debug/info/warning/error/critical, dotted-name hierarchy with
+# effective-level inheritance, a Formatter producing "LEVEL name: message").
+#
+# This is a first-pass, SINGLE-THREADED, in-process implementation. See the two "GAP" notes
+# below for genuine Tigr-language limitations this file had to work around (reported upstream,
+# not hacked around in Rust per the porting task's instructions):
+#
+#   GAP 1 (compiler bug): a class field declared `x: dict` cannot be initialized in `__init__`
+#   with ANY dict literal (even `{}` or a non-empty one) -- it always fails sema check E0353
+#   ("field 'x' is initialized with a value of the wrong type"). Root cause (read from
+#   crates/tigr_sema/src/check.rs): plain variable assignment (`check_store`, ~line 2478) has a
+#   special case treating two `dict` types as compatible when either side's value-type is `Any`
+#   (which is what a bare `x: dict` annotation and a `{}`/literal dict both resolve to), but
+#   `coerce_to` (~line 1964), the function used for class-field *initialization* specifically,
+#   has no such case -- it only special-cases `Type::Any` itself, not `Type::Dict(_)` wrapping
+#   `Any`. So a dict-typed class field can never be initialized, full stop. WORKAROUND: this
+#   module uses parallel `list[str]`/`list[int]` fields plus linear scan instead of a dict-based
+#   registry. Fine at the expected scale (a handful to a few hundred loggers per process); would
+#   not scale to thousands of distinct logger names looked up in a hot loop.
+#
+#   GAP 1b (compiler constraint): `__init__` bodies may only contain statements of the exact
+#   shape `self.<field> = <parameter-or-literal>` (E0390 "this '__init__' form is not supported
+#   yet" otherwise) -- a `.append()` call on a just-assigned list field inside `__init__` is
+#   rejected. WORKAROUND: seed any non-empty initial list state via a list *literal* directly
+#   (`self.names = [""]`), not via assign-then-append.
+#
+#   GAP 1c (compiler bug / ICE, reported upstream, NOT worked around by hacking Rust): a
+#   function/method using `while True:` with a body that mixes `return` statements with a
+#   fall-through (no-return) branch that loops back crashes the compiler itself --
+#   `internal compiler error: MIR verification failed ...; first: fn N f(...): bbN is not
+#   terminated` -- for BOTH `tigr dev eval` and (confirmed via a 4-line minimal repro,
+#   `def f(x: int) -> int: while True: ... ; print(f(5))`) outside any class/dict context, so
+#   this is a general MIR-lowering bug, not specific to this module. WORKAROUND: this module's
+#   `effective_level` uses a `result = -1; while result == -1: ...` sentinel loop with a single
+#   `return` after the loop, instead of `while True` + early `return`s.
+#
+#   GAP 2 (missing primitive): Tigr has no way to write to the process's real stderr stream from
+#   `.tg` source. `print()` only ever writes to stdout (confirmed in
+#   crates/tigr_sema/src/call.rs: `file=`/`flush=` kwargs on `print()` are explicitly rejected as
+#   "deferred/unsupported"). `sys.stderr` exists only as the placeholder string `"<stderr>"` for
+#   introspection (crates/tigr_eval/src/stdlib_sys.rs), not a writable stream. The tigr-log
+#   README's own suggestion to "reuse the main stdlib's existing `Machine.stderr` incremental-
+#   output mechanism" does not correspond to anything reachable from `.tg` source today -- it
+#   may exist only as an internal Rust-side diagnostics path. So this module's default handler
+#   writes to STDOUT via `print()`, not stderr, which is a real behavior difference from both
+#   Python's `logging` (stderr by default) and the original Rust `tigr-log` crate.
+
+import time as pylog_time
+
+# ---------------------------------------------------------------------------------------------
+# Levels (mirrors Python's logging level constants exactly).
+# ---------------------------------------------------------------------------------------------
+
+NOTSET: int = 0
+DEBUG: int = 10
+INFO: int = 20
+WARNING: int = 30
+ERROR: int = 40
+CRITICAL: int = 50
+
+
+def level_name(level: int) -> str:
+    """Mirrors `logging.getLevelName`."""
+    if level >= CRITICAL:
+        return "CRITICAL"
+    elif level >= ERROR:
+        return "ERROR"
+    elif level >= WARNING:
+        return "WARNING"
+    elif level >= INFO:
+        return "INFO"
+    elif level >= DEBUG:
+        return "DEBUG"
+    else:
+        return "NOTSET"
+
+
+# ---------------------------------------------------------------------------------------------
+# Registry: shared, module-level logger-name -> level table (see GAP 1 above for why this is
+# parallel lists rather than a dict). "" (empty string) is the name used for the root logger.
+# ---------------------------------------------------------------------------------------------
+
+class _Registry:
+    names: list[str]
+    levels: list[int]
+
+    def __init__(self) -> None:
+        # Root logger ("") seeded via list literals, not assign-then-append (GAP 1b): unset
+        # explicitly, defaults to WARNING like Python's root logger. Must be the raw literal
+        # 30, not the `WARNING` name -- `__init__` rejects anything but a parameter or a literal
+        # here (GAP 1b), even a reference to a module-level constant.
+        self.names = [""]
+        self.levels = [30]
+
+    def index_of(self, name: str) -> int:
+        i = 0
+        while i < len(self.names):
+            if self.names[i] == name:
+                return i
+            i = i + 1
+        return -1
+
+    def ensure(self, name: str) -> int:
+        """Returns the index for `name`, creating a NOTSET entry if it doesn't exist yet."""
+        existing = self.index_of(name)
+        if existing >= 0:
+            return existing
+        self.names.append(name)
+        self.levels.append(NOTSET)
+        return len(self.names) - 1
+
+    def set_level(self, name: str, level: int) -> None:
+        idx = self.ensure(name)
+        self.levels[idx] = level
+
+    def own_level(self, name: str) -> int:
+        """The level explicitly set on `name`, or NOTSET if none was ever set."""
+        idx = self.index_of(name)
+        if idx < 0:
+            return NOTSET
+        return self.levels[idx]
+
+    def parent_name(self, name: str) -> str:
+        """Mirrors Python logging's dotted-name parent lookup: "a.b.c" -> "a.b" -> "a" -> ""."""
+        if name == "":
+            return ""
+        cut = name.rfind(".")
+        if cut < 0:
+            return ""
+        return name[0:cut]
+
+    def effective_level(self, name: str) -> int:
+        """Walks up the dotted-name chain to the first ancestor (inclusive) with an explicit
+        level set, falling back to the root's level (never NOTSET, since __init__ seeds it).
+        Mirrors Python's `Logger.getEffectiveLevel`. Uses a sentinel-loop shape, not
+        `while True:` + early `return`, to avoid GAP 1c's compiler ICE."""
+        current = name
+        result = -1
+        while result == -1:
+            lvl = self.own_level(current)
+            if lvl != NOTSET:
+                result = lvl
+            elif current == "":
+                result = WARNING
+            else:
+                current = self.parent_name(current)
+        return result
+
+
+_registry = _Registry()
+
+
+# ---------------------------------------------------------------------------------------------
+# Formatter: "LEVEL name: message", optionally prefixed with a raw Unix-epoch timestamp (no
+# strftime-equivalent exists yet in Tigr's `time` module, so this cannot produce a human
+# calendar date/time the way Python's default `"%(asctime)s ..."` does -- see module docstring
+# header; this is a known, deliberate simplification, not an oversight).
+# ---------------------------------------------------------------------------------------------
+
+class Formatter:
+    include_timestamp: bool
+
+    def __init__(self, include_timestamp: bool) -> None:
+        self.include_timestamp = include_timestamp
+
+    def format(self, level: int, name: str, msg: str) -> str:
+        lname = level_name(level)
+        display_name = name
+        if display_name == "":
+            display_name = "root"
+        if self.include_timestamp:
+            ts = pylog_time.now()
+            return f"{ts} {lname} {display_name}: {msg}"
+        else:
+            return f"{lname} {display_name}: {msg}"
+
+
+_default_formatter = Formatter(False)
+
+
+# ---------------------------------------------------------------------------------------------
+# Logger: a thin handle over (name, shared _registry). Two `get_logger("x")` calls return
+# distinct Logger objects, but since all level state lives in `_registry`, they are
+# behaviorally identical -- mutating one's level via `set_level` is visible through the other,
+# matching Python's single-instance-per-name guarantee in every way that's observable.
+# ---------------------------------------------------------------------------------------------
+
+class Logger:
+    name: str
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def set_level(self, level: int) -> None:
+        _registry.set_level(self.name, level)
+
+    def get_effective_level(self) -> int:
+        return _registry.effective_level(self.name)
+
+    def is_enabled_for(self, level: int) -> bool:
+        return level >= self.get_effective_level()
+
+    def _log(self, level: int, msg: str) -> None:
+        if not self.is_enabled_for(level):
+            return
+        line = _default_formatter.format(level, self.name, msg)
+        # GAP 2 (see module docstring header): this is STDOUT, not stderr -- no stderr-write
+        # primitive exists in Tigr today.
+        print(line)
+
+    def debug(self, msg: str) -> None:
+        self._log(DEBUG, msg)
+
+    def info(self, msg: str) -> None:
+        self._log(INFO, msg)
+
+    def warning(self, msg: str) -> None:
+        self._log(WARNING, msg)
+
+    def error(self, msg: str) -> None:
+        self._log(ERROR, msg)
+
+    def critical(self, msg: str) -> None:
+        self._log(CRITICAL, msg)
+
+
+def get_logger(name: str) -> Logger:
+    """Mirrors Python's `logging.getLogger(name)`. `_registry.ensure` seeds a NOTSET entry so
+    the name participates in `effective_level` lookups even before any `set_level` call."""
+    _registry.ensure(name)
+    return Logger(name)
+
+
+def basic_config(level: int) -> None:
+    """Mirrors Python's `logging.basicConfig(level=...)` in its simplest form: sets the root
+    logger's level."""
+    _registry.set_level("", level)

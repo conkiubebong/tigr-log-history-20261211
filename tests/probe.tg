@@ -1,0 +1,2 @@
+from pylog import level_name, INFO
+assert level_name(INFO) == "INFO"
